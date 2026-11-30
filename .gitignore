@@ -1,0 +1,10 @@
+.n8n/
+node_modules/
+data/signups.csv
+data/signups.db
+data/notifications.log
+data/*.db
+__pycache__/
+.pytest_cache/
+*.pyc
+.venv/
