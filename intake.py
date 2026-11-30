@@ -1,8 +1,8 @@
-#!/usr/bin/env python3
-"""Local signup intake helper for n8n Execute Command node."""
+"""Local signup intake handler for n8n Execute Command nodes."""
+
+from __future__ import annotations
 
 import argparse
-import contextlib
 import csv
 import json
 import re
@@ -11,149 +11,166 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-EMAIL_REGEX = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
-
-
-def fail(error_msg: str) -> int:
-    """Print error JSON to stdout and return exit code 1."""
-    sys.stdout.write(json.dumps({"ok": False, "error": error_msg}) + "\n")
-    return 1
+CSV_COLUMNS = ("received_at", "name", "email", "event", "notes")
+EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Construct CLI argument parser."""
-    parser = argparse.ArgumentParser(
-        description="Local signup intake helper for n8n Execute Command node"
-    )
+    parser = argparse.ArgumentParser(description="Process a signup intake JSON payload.")
+    source_group = parser.add_mutually_exclusive_group()
+    source_group.add_argument("--json", dest="json_str", help="JSON payload string.")
+    source_group.add_argument("--file", dest="json_file", help="Path to a JSON payload file.")
     parser.add_argument(
         "--csv",
         default="data/signups.csv",
-        help="Path to CSV file (default: data/signups.csv)",
+        help="Path to output CSV file (default: data/signups.csv).",
     )
     parser.add_argument(
         "--log",
         default="data/notifications.log",
-        help="Path to notification log (default: data/notifications.log)",
+        help="Path to dry-run notifications log file (default: data/notifications.log).",
     )
     parser.add_argument(
         "--sqlite",
         default=None,
-        help="Optional SQLite database path",
-    )
-    parser.add_argument(
-        "--json",
-        dest="json_str",
-        default=None,
-        help="Input JSON payload string",
-    )
-    parser.add_argument(
-        "--file",
-        dest="file_path",
-        default=None,
-        help="Input JSON file path",
+        help="Optional path to SQLite database file.",
     )
     return parser
 
 
-def load_payload(args: argparse.Namespace) -> tuple[dict | None, str | None]:
-    """Load JSON payload from string, file, or stdin."""
-    raw_text = None
+def _load_payload(args: argparse.Namespace) -> dict[str, object]:
+    if args.json_str is not None:
+        raw = args.json_str
+    elif args.json_file is not None:
+        raw = Path(args.json_file).read_text(encoding="utf-8")
+    else:
+        raw = sys.stdin.read()
+
+    if not raw or not raw.strip():
+        raise ValueError("empty JSON input")
+
     try:
-        if args.json_str is not None:
-            raw_text = args.json_str
-        elif args.file_path is not None:
-            raw_text = Path(args.file_path).read_text(encoding="utf-8")
-        else:
-            raw_text = sys.stdin.read()
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid JSON: {exc.msg}") from exc
 
-        if not raw_text or not raw_text.strip():
-            return None, "Empty input payload"
+    if not isinstance(data, dict):
+        raise TypeError("JSON payload must be an object")
 
-        data = json.loads(raw_text)
-        if not isinstance(data, dict):
-            return None, "Payload must be a JSON object"
-        return data, None
-    except json.JSONDecodeError as err:
-        return None, f"Invalid JSON syntax: {err}"
-    except OSError as err:
-        return None, f"Failed to read input: {err}"
+    return data
 
 
-def main(argv: list[str] | None = None) -> int:
-    """Entry point for intake helper."""
-    parser = build_parser()
-    args = parser.parse_args(argv)
+def _validate_payload(data: dict[str, object]) -> dict[str, str]:
+    raw_name = data.get("name")
+    if not isinstance(raw_name, str) or not raw_name.strip():
+        raise ValueError("missing or empty required field: name")
+    name = raw_name.strip()
 
-    payload, err = load_payload(args)
-    if err is not None or payload is None:
-        return fail(err or "Invalid payload")
+    raw_email = data.get("email")
+    if not isinstance(raw_email, str) or not EMAIL_PATTERN.match(raw_email.strip()):
+        raise ValueError("invalid or missing required field: email")
+    email = raw_email.strip()
 
-    name_val = payload.get("name")
-    if not isinstance(name_val, str) or not name_val.strip():
-        return fail("missing or empty required field: name")
-    name = name_val.strip()
+    raw_event = data.get("event")
+    if raw_event is None:
+        event = ""
+    elif isinstance(raw_event, str):
+        event = raw_event.strip()
+    else:
+        event = str(raw_event).strip()
 
-    email_val = payload.get("email")
-    if not isinstance(email_val, str) or not EMAIL_REGEX.match(email_val.strip()):
-        return fail("invalid or missing required field: email")
-    email = email_val.strip()
+    raw_notes = data.get("notes")
+    if raw_notes is None:
+        notes = ""
+    elif isinstance(raw_notes, str):
+        notes = raw_notes.strip()
+    else:
+        notes = str(raw_notes).strip()
 
-    event_val = payload.get("event")
-    event = str(event_val).strip() if event_val is not None else ""
-
-    notes_val = payload.get("notes")
-    notes = str(notes_val).strip() if notes_val is not None else ""
-
-    received_at = datetime.now(timezone.utc).isoformat()  # noqa: UP017
-
-    # 1. Append CSV
-    csv_path = Path(args.csv)
-    csv_path.parent.mkdir(parents=True, exist_ok=True)
-    write_header = not csv_path.exists() or csv_path.stat().st_size == 0
-    with csv_path.open("a", encoding="utf-8", newline="") as f:
-        writer = csv.writer(f)
-        if write_header:
-            writer.writerow(["received_at", "name", "email", "event", "notes"])
-        writer.writerow([received_at, name, email, event, notes])
-
-    # 2. Append Dry-Run Log
-    log_path = Path(args.log)
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    safe_name = name.replace("\r", " ").replace("\n", " ")
-    safe_email = email.replace("\r", " ").replace("\n", " ")
-    safe_event = event.replace("\r", " ").replace("\n", " ")
-    event_label = safe_event if safe_event else "none"
-    log_line = (
-        f"[DRY-RUN] Notification for {safe_name} <{safe_email}> "
-        f"(event={event_label}) at {received_at}\n"
-    )
-    with log_path.open("a", encoding="utf-8") as f:
-        f.write(log_line)
-
-    # 3. Optional SQLite Insert
-    if args.sqlite:
-        db_path = Path(args.sqlite)
-        db_path.parent.mkdir(parents=True, exist_ok=True)
-        with contextlib.closing(sqlite3.connect(db_path)) as conn, conn:
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS signups ("
-                "received_at TEXT, name TEXT, email TEXT, event TEXT, notes TEXT)"
-            )
-            conn.execute(
-                "INSERT INTO signups (received_at, name, email, event, notes) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (received_at, name, email, event, notes),
-            )
-
-    result = {
-        "ok": True,
-        "received_at": received_at,
+    return {
         "name": name,
         "email": email,
         "event": event,
         "notes": notes,
     }
-    sys.stdout.write(json.dumps(result) + "\n")
+
+
+def _append_csv(csv_path: Path, row: dict[str, str]) -> None:
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    write_header = not csv_path.exists() or csv_path.stat().st_size == 0
+    with csv_path.open("a", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle, lineterminator="\n")
+        if write_header:
+            writer.writerow(CSV_COLUMNS)
+        writer.writerow([row[col] for col in CSV_COLUMNS])
+
+
+def _append_log(log_path: Path, row: dict[str, str]) -> None:
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    clean_name = " ".join(row["name"].splitlines())
+    clean_email = " ".join(row["email"].splitlines())
+    clean_event = " ".join(row["event"].splitlines())
+    line = (
+        f"[DRY-RUN] Would notify signup for name={clean_name} "
+        f"email={clean_email} event={clean_event}\n"
+    )
+    with log_path.open("a", encoding="utf-8") as handle:
+        handle.write(line)
+
+
+def _insert_sqlite(db_path: Path, row: dict[str, str]) -> None:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path)
+    try:
+        with conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS signups (
+                    received_at TEXT,
+                    name TEXT,
+                    email TEXT,
+                    event TEXT,
+                    notes TEXT
+                )
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO signups (received_at, name, email, event, notes)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                tuple(row[col] for col in CSV_COLUMNS),
+            )
+    finally:
+        conn.close()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        payload = _load_payload(args)
+        cleaned = _validate_payload(payload)
+    except (OSError, TypeError, ValueError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}))
+        return 1
+
+    received_at = datetime.now(timezone.utc).isoformat()  # noqa: UP017
+    row = {
+        "received_at": received_at,
+        "name": cleaned["name"],
+        "email": cleaned["email"],
+        "event": cleaned["event"],
+        "notes": cleaned["notes"],
+    }
+
+    _append_csv(Path(args.csv), row)
+    _append_log(Path(args.log), row)
+    if args.sqlite:
+        _insert_sqlite(Path(args.sqlite), row)
+
+    print(json.dumps({"ok": True, **row}))
     return 0
 
 
