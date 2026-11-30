@@ -165,10 +165,14 @@ def main(argv: list[str] | None = None) -> int:
         "notes": cleaned["notes"],
     }
 
-    _append_csv(Path(args.csv), row)
-    _append_log(Path(args.log), row)
-    if args.sqlite:
-        _insert_sqlite(Path(args.sqlite), row)
+    try:
+        _append_csv(Path(args.csv), row)
+        _append_log(Path(args.log), row)
+        if args.sqlite:
+            _insert_sqlite(Path(args.sqlite), row)
+    except (OSError, sqlite3.Error) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}))
+        return 1
 
     print(json.dumps({"ok": True, **row}))
     return 0

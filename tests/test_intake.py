@@ -215,3 +215,31 @@ def test_optional_sqlite_insert(tmp_path: Path) -> None:
         "Moon Landing",
         "Flight software",
     )
+
+
+def test_write_failure_returns_json_error(tmp_path: Path) -> None:
+    csv_as_dir = tmp_path / "not-a-file"
+    csv_as_dir.mkdir()
+    log_path = tmp_path / "notifications.log"
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT_PATH),
+            "--json",
+            json.dumps({"name": "Ada", "email": "ada@example.com"}),
+            "--csv",
+            str(csv_as_dir),
+            "--log",
+            str(log_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert proc.returncode == 1
+    body = json.loads(proc.stdout)
+    assert body["ok"] is False
+    assert isinstance(body["error"], str) and body["error"]
+    assert not log_path.exists()
